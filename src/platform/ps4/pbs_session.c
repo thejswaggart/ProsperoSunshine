@@ -15,6 +15,12 @@
 #define PS_PBS_READ_LIMIT 0x200000  // PBS reads into 2 MiB
 #define PS_PBS_AVCAP_BUSY 0x80a70008u
 #define PS_PBS_RING_OVERRUN 0x80a70004u
+// A mid-stream ReadVideo fault seen on long sessions: the console's Avcap/RemotePlay capture gives out (its daemon then
+// respawns, exactly as on a client reconnect). Recoverable in place by reopening the capture, unlike a generic read error.
+#define PS_PBS_READVIDEO_FAULT 0x80a70009u
+// Cap on how many times one stream will reopen the capture in place before giving up and dropping the stream, so a capture
+// that faults over and over can't thrash forever masking a genuinely dead pipeline.
+#define PS_PBS_MAX_INPLACE_RECOVERIES 3u
 // On a Moonlight reconnect the SceRemotePlay daemon PBS injects into is torn down and respawned; the whole open is retried
 // (with a fresh pbs_ps4_capture_reset each time) until it succeeds or this many ms elapse, to ride out that respawn window.
 // Kept short enough not to outlast the client's own stream-start timeout; a single failed attempt still leaves the process
@@ -36,6 +42,10 @@ static int warm;
 static int capture_lost;
 static uint8_t warm_headers[256];
 static size_t warm_headers_len;
+// The clamped bitrate of the current stream, kept so an in-place recovery can reopen the capture with the same request.
+static unsigned current_bitrate_kbps;
+// How many times the capture has been reopened in place during this stream (reset on each fresh open).
+static unsigned inplace_recoveries;
 
 static uint64_t milliseconds(void) {
     struct timespec ts;
@@ -222,6 +232,8 @@ int ps_pbs_open(const char *log_path, unsigned bitrate_kbps, uint8_t *headers, s
     const uint32_t firmware_version = kernel_get_fw_version();
     if (bitrate_kbps < 1000) bitrate_kbps = 1000;
     if (bitrate_kbps > 15000) bitrate_kbps = 15000;
+    current_bitrate_kbps = bitrate_kbps;
+    inplace_recoveries = 0;
     if (session_log) {
         char when[32] = "";
         const time_t now = time(NULL);
@@ -291,6 +303,60 @@ int ps_pbs_open(const char *log_path, unsigned bitrate_kbps, uint8_t *headers, s
     return rc;
 }
 
+// In-place recovery from a mid-stream ReadVideo fault (0x80A70009). The console's Avcap/RemotePlay capture has given out and
+// its daemon is respawning under us — the same situation a client reconnect recovers from. Instead of dropping the Moonlight
+// stream and making the client reconnect, tear the faulted capture down and cold-reopen it in place (the same
+// pbs_ps4_capture_reset + open_sequence the reconnect cold path runs), reopen the per-stream audio channel if it was open,
+// and let the fresh Start emit a new IDR. The client keeps its session and sees a brief stall, then a new keyframe. Returns 0
+// on success (the caller treats it as "no frame yet" and keeps streaming) or -1 to fall back to today's behaviour: mark the
+// capture lost and end the stream, which the client's own reconnect then recovers. The client is still decoding against the
+// SPS/PPS from the original open, so recovery is abandoned (-1) if the encoder comes back with different parameter sets.
+static int recover_capture_in_place(void) {
+    if (warm_headers_len == 0 || warm_headers_len > sizeof warm_headers) return -1;  // no cached headers to validate against
+    if (inplace_recoveries >= PS_PBS_MAX_INPLACE_RECOVERIES) {
+        note("%s\n", "in-place recovery budget exhausted; ending the stream", 0);
+        return -1;
+    }
+    ++inplace_recoveries;
+    const int had_audio = audio_handle != NULL;
+    mark("recover: ReadVideo fault 0x80a70009, reopening the capture in place");
+    release_session();  // drop the faulted video + audio; the daemon is respawning under us
+    warm = 0;
+    uint8_t scratch[256];
+    const uint64_t deadline = milliseconds() + PS_PBS_OPEN_DEADLINE_MS;
+    int rc = -1;
+    for (unsigned attempt = 1;; ++attempt) {
+        pbs_ps4_capture_reset(session_log);
+        rc = open_sequence(current_bitrate_kbps, scratch, sizeof scratch);
+        if (rc > 0) break;
+        release_session();  // tear down this attempt; keep the session log open for the retry
+        if (milliseconds() >= deadline) break;
+        if (session_log) {
+            fprintf(session_log, "in-place recovery attempt %u failed (step %d); resetting and retrying\n", attempt, rc);
+            fflush(session_log);
+        }
+        usleep(500000);  // let SceRemotePlay finish respawning before the next attempt
+    }
+    if (rc <= 0) {
+        note("%s\n", "in-place recovery could not reopen the capture; ending the stream", 0);
+        return -1;  // leave capture_lost to the caller
+    }
+    if ((size_t)rc != warm_headers_len || memcmp(scratch, warm_headers, warm_headers_len) != 0) {
+        note("%s\n", "in-place recovery: SPS/PPS changed on reopen; ending the stream so the client re-signals", 0);
+        release_session();
+        return -1;
+    }
+    warm = 1;
+    if (had_audio) ps_pbs_audio_open();  // restore the per-stream audio channel the release closed (video already recovered)
+    last_frame_ms = milliseconds();
+    if (session_log) {
+        fprintf(session_log, "in-place recovery ok (attempt %u/%u); capture reopened, fresh IDR to follow\n",
+                inplace_recoveries, (unsigned)PS_PBS_MAX_INPLACE_RECOVERIES);
+        fflush(session_log);
+    }
+    return 0;
+}
+
 int ps_pbs_read(void *destination, size_t capacity) {
     if (!started) return -1;
     unsigned char info[0x40] = {0};
@@ -307,6 +373,10 @@ int ps_pbs_read(void *destination, size_t capacity) {
     }
     if (rc < 0) {
         note("%s rc=%08x\n", "ReadVideo failed", rc);
+        // A 0x80A70009 fault is the recoverable kind (the capture daemon is respawning): reopen in place and keep the stream
+        // alive. Any other read error, or a failed recovery, is treated as a lost capture as before.
+        if ((uint32_t)rc == PS_PBS_READVIDEO_FAULT && recover_capture_in_place() == 0)
+            return 0;
         capture_lost = 1;  // the capture is gone; ps_pbs_close releases the daemon instead of holding it warm
         return -1;
     }
