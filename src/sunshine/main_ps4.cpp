@@ -179,8 +179,10 @@ int main(int argc, char *argv[]) {
     // console, and the app list is fixed in process_ps4.cpp anyway.
     if (const auto apps = platf::appdata() / "apps.json"; !std::filesystem::exists(apps, ec))
         std::ofstream(apps) << R"({"env":{},"apps":[{"name":"PS4 Screen"}]})" << '\n';
-    // A dead client is noticed after 2 s instead of upstream's 10 (Moonlight pings every 100 ms); sunshine.conf can override it.
-    config::stream.ping_timeout = 2s;
+    // How long with no client control-ping before the session is torn down (Moonlight pings ~every 100 ms). Kept at
+    // upstream's 10 s rather than a tighter value: on a busy LAN, congestion can delay the tiny control pings for a second
+    // or two, and a shorter window turned those bursts into "Ping Timeout" disconnects. sunshine.conf can still override it.
+    config::stream.ping_timeout = 10s;
     mail::man = std::make_shared<safe::mail_raw_t>();
     if (const int rc = config::parse(argc, argv)) {
         ps_diag_log("ProsperoSunshine: host config::parse returned %d\n", rc);
