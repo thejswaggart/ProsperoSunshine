@@ -1,0 +1,61 @@
+PS4: match nexHEN's kern_ptrace gate and allow-stub encoding.
+
+The runtime layout scanner only recognised GoldHEN's encoding of the
+kern_ptrace debug gate, so under nexHEN pbs_ps4_firmware_find() returned
+NULL and PS4 capture failed with "kernel layout wasn't found" (-2). The
+gate is the same code at the same address on the same firmware; nexHEN
+just opens it with functionally-equivalent but differently-encoded
+instructions. Two spots in the discovery signature were GoldHEN-specific:
+
+  - The request-bitmask gate's "subsequent credential check" is a 6-byte
+    conditional jump (0f 84 rel32). GoldHEN leaves it intact and lets the
+    scanner reconstruct it; nexHEN NOPs it out (90 x6). allow_mask pinned
+    0f 84 as fixed bytes, so the pattern missed. Those two bytes are only
+    a landmark (candidate() never reads them), so wildcard them the same
+    way the first branch already tolerates 77/eb.
+
+  - The access-manager allow stub is mov al,1; ret (b0 01 c3) under
+    GoldHEN but mov rax,1; ret (48 c7 c0 01 00 00 00 c3) under nexHEN --
+    same effect, different encoding. Accept both, and record the stub
+    bytes actually found in acmgr_signature so control.c's pre-arm verify
+    matches on either HEN instead of a hardcoded b0 01 c3.
+
+Confirmed on firmware 13.52 under nexHEN: the corrected scanner resolves
+the layout and candidate() cross-validation (acmgr + both gates) passes.
+GoldHEN behaviour is unchanged (the widened mask and the stored stub
+bytes both still match its encoding).
+
+--- a/payload/src/platform/ps4/system/layout.c
++++ b/payload/src/platform/ps4/system/layout.c
+@@ -29,7 +29,7 @@
+   "\x4c\x0f\xa3\xe0\x0f\x83\x02\x02\x00\x00\x85\xdb\x0f\x84\x19\x02\x00\x00"
+   "\x4c\x8b\xb5\xb8\xfe\xff\xff\x49\x8b\x46\x08\x48\x8b\x78\x40\xe8\x49\xc4\x04\x00";
+ static const char allow_mask[] =
+-  "xxx??xxxxxxxxxxxxxxxx????xxxx????xxx????xxxxxxxxx????";
++  "xxx??xxxxxxxxxxxxxxxx????xx??????xxx????xxxxxxxxx????";
+ _Static_assert(sizeof allow_mask == sizeof allow_pattern, "allow signature mask");
+ /* 6.72 compiler layout: request in EBX/R14D, thread in R12, target in R14.
+  * Measured from kernel-code-06720001.bin; offsets are still discovered.
+@@ -84,8 +84,11 @@
+     uint64_t dest;
+     if (relative(a-before+i+5,buf+i+1,&dest) || !inside(dest,text,size,sizeof stub) ||
+         read(opaque,dest,stub,sizeof stub)) return -1;
+-    /* Jailbreak-provided allow stub, not a target to patch. */
+-    if (memcmp(stub,"\xb0\x01\xc3",3)) return -1;
++    /* Jailbreak-provided allow stub, not a target to patch. GoldHEN uses
++     * mov al,1; ret (b0 01 c3); nexHEN uses mov rax,1; ret
++     * (48 c7 c0 01 00 00 00 c3) -- same effect, different encoding. */
++    if (memcmp(stub,"\xb0\x01\xc3",3) &&
++        memcmp(stub,"\x48\xc7\xc0\x01\x00\x00\x00\xc3",8)) return -1;
+     acmgr=dest; ++acmgr_count;
+   }
+   if (acmgr_count!=1) return -1;
+@@ -110,7 +113,7 @@
+   memset(out,0,sizeof *out);
+   out->name="Runtime-validated ptrace / exported Avcap ABI";
+   out->acmgr_offset=(unsigned)(acmgr-base);
+-  memcpy(out->acmgr_signature,"\xb0\x01\xc3",3);
++  memcpy(out->acmgr_signature,stub,3); /* actual allow-stub (b0 01 c3 or 48 c7 c0) */
+   out->gates[0].offset=(unsigned)(a+3-base);
+   out->gates[0].size=2;
+   memcpy(out->gates[0].before,allow+3,2); out->gates[0].before[0]=0x77;
