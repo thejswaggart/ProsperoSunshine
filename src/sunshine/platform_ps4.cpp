@@ -294,15 +294,17 @@ public:
 
 std::unique_ptr<audio_control_t> audio_control() { return std::make_unique<silent_audio_control>(); }
 
-// Input: one native virtual DualShock 4 on /dev/hid (platform/ps5/pad.c, shared with the PS5 host), fed by Moonlight's
-// gamepad state, including the DualShock 4 motion sensors (accelerometer and gyro; orientation is left level and the
-// touchpad is not forwarded yet). Keyboard and mouse are not forwarded. One controller at a time: a newly announced
+// Input: one virtual DualShock 4 created INSIDE SceRemotePlay through the capture worker (scepad_inject.c ->
+// pbs_ps4_pad_*, pbs-payload capture/remote.c), fed by Moonlight's gamepad state, including the DualShock 4 motion sensors
+// (accelerometer and gyro; orientation is left level and the touchpad is not forwarded yet). The pad therefore exists only
+// while a capture session is live. Keyboard and mouse are not forwarded. One controller at a time: a newly announced
 // controller replaces the open one (newest wins), so a reconnect — or a swap after a controller was powered off without
 // Moonlight sending a removal — takes over the slot instead of being refused. Every arrival/rebind/free is logged with its
 // Moonlight indices so we can see exactly what the client signals on a controller power-off.
 struct input_raw_t {
     std::mutex mutex;
-    ps_pad *pad = nullptr;
+    uint32_t device = 0;  // libScePad virtual-device id inside SceRemotePlay (from ps_scepad_add), 0 when none
+    bool open = false;    // a virtual pad is currently created for this slot
     int pad_nr = -1;  // the Moonlight global index that owns the pad
     // Motion: a client only sends the sensors the host asks for, so the owning session's control-stream queue is kept to
     // make that request, with the device-relative index the client echoes back in each motion packet. The latest sample
@@ -317,15 +319,17 @@ struct input_raw_t {
     ps_pad_state last{0, 128, 128, 128, 128, 0, 0};  // neutral: no buttons, centred sticks, no triggers
 };
 
-// Fully remove the virtual controller: libScePad's virtual-device entry first (scePadVirtualDeviceDeleteDevice), then the
-// /dev/hid device (ps_pad_close, which also sends a neutral state and closes the fd). Doing only the /dev/hid delete left
-// libScePad's entry behind, so the console still listed a leftover controller after the stream pad went away.
-static void close_virtual_pad(ps_pad *pad) {
-    if (!pad) return;
-    const int del_rc = ps_scepad_remove(static_cast<int32_t>(ps_pad_device_id(pad)));
-    const int rc = ps_pad_close(pad);
-    BOOST_LOG(info) << "PS4 input: virtual controller removed (scePadVirtualDeviceDeleteDevice rc="sv << del_rc
-                    << ", /dev/hid rc="sv << rc << ')';
+// Drop our reference to the virtual controller WITHOUT calling into SceRemotePlay. At stream end the capture backend holds
+// SceRemotePlay and the worker warm for a fast reconnect (it does not tear them down); driving the virtual pad
+// (InsertData/DeleteDevice) in that just-closed warm state crashed the host (SIGSEGV on a bad rip). Instead the device is
+// removed at the NEXT session's add — pbs_ps4_pad_* remembers the id and deletes a stale one while capture is healthy — or
+// it dies when SceRemotePlay respawns. So removal only ever runs in a known-good state, never during the warm-close window.
+// This also covers a mid-stream controller swap: the replacement's add cleans up the previous device first.
+static void close_virtual_pad(input_raw_t *raw) {
+    if (!raw->open) return;
+    BOOST_LOG(info) << "PS4 input: virtual controller released (removal deferred to the next connect)"sv;
+    raw->open = false;
+    raw->device = 0;
 }
 
 // Ask the client to start sending accelerometer and gyro at 100 Hz (as the PS5 host does). A client with no sensors
@@ -338,7 +342,7 @@ static void request_motion(const input_raw_t &raw) {
 }
 
 void freeInput(input_raw_t *input) {
-    if (input->pad) close_virtual_pad(input->pad);
+    close_virtual_pad(input);
     delete input;
 }
 input_t input() { return input_t{new input_raw_t}; }
@@ -381,19 +385,18 @@ uint32_t to_ds4_buttons(uint32_t m) {
 }
 }  // namespace
 
-// Inject one full frame — the last button/stick state plus the latest motion — into the virtual pad. The /dev/hid INSERT
-// ioctl is rejected on PS4 (EIO); inject through libScePad, which works there, addressing the pad by the /dev/hid ADD
-// handle. Both gamepad_update (new buttons/sticks) and gamepad_motion (new sensors) call this, so motion reaches the game
-// even when no button or stick moves. The caller holds input_raw_t::mutex.
+// Inject one full frame — the last button/stick state plus the latest motion — into the virtual pad living inside
+// SceRemotePlay (through the capture worker). Both gamepad_update (new buttons/sticks) and gamepad_motion (new sensors)
+// call this, so motion reaches the game even when no button or stick moves. The caller holds input_raw_t::mutex.
 static int inject_frame(const input_raw_t &raw) {
-    return ps_scepad_inject(static_cast<int32_t>(ps_pad_device_id(raw.pad)), raw.last.buttons, raw.last.lx, raw.last.ly,
-                            raw.last.rx, raw.last.ry, raw.last.l2, raw.last.r2, raw.gyro, raw.accel);
+    return ps_scepad_inject(raw.device, raw.last.buttons, raw.last.lx, raw.last.ly, raw.last.rx, raw.last.ry,
+                            raw.last.l2, raw.last.r2, raw.gyro, raw.accel);
 }
 
 void gamepad_update(input_t &input, int nr, const gamepad_state_t &state) {
     auto raw = static_cast<input_raw_t *>(input.get());
     std::lock_guard lock(raw->mutex);
-    if (!raw->pad || nr != raw->pad_nr) return;
+    if (!raw->open || nr != raw->pad_nr) return;
     ps_pad_state s{};
     s.buttons = to_ds4_buttons(state.buttonFlags);
     if (state.lt) s.buttons |= PS_PAD_L2;  // the digital L2/R2 bits, set once the analog trigger moves
@@ -420,7 +423,7 @@ void gamepad_touch(input_t &, const gamepad_touch_t &) {}
 void gamepad_motion(input_t &input, const gamepad_motion_t &motion) {
     auto raw = static_cast<input_raw_t *>(input.get());
     std::lock_guard lock(raw->mutex);
-    if (!raw->pad || motion.id.globalIndex != raw->pad_nr) return;
+    if (!raw->open || motion.id.globalIndex != raw->pad_nr) return;
     if (motion.motionType == prospero::moonlight::motion_accel) {
         raw->accel[0] = prospero::accel_to_g(motion.x);
         raw->accel[1] = prospero::accel_to_g(motion.y);
@@ -461,8 +464,8 @@ int alloc_gamepad(input_t &input, const gamepad_id_t &id, const gamepad_arrival_
     raw->client_index = id.clientRelativeIndex;
     BOOST_LOG(info) << "PS4 input: gamepad arrival, global="sv << id.globalIndex << " clientIdx="sv
                     << static_cast<int>(id.clientRelativeIndex)
-                    << (raw->pad ? " (a pad is already open for nr="s + std::to_string(raw->pad_nr) + ")"s : ""s);
-    if (raw->pad) {
+                    << (raw->open ? " (a pad is already open for nr="s + std::to_string(raw->pad_nr) + ")"s : ""s);
+    if (raw->open) {
         if (raw->pad_nr == id.globalIndex) {
             // Same slot re-announced: keep the open pad rather than refuse, so a reconnect doesn't strand the controller.
             // A reconnected client must be asked for motion again.
@@ -475,30 +478,30 @@ int alloc_gamepad(input_t &input, const gamepad_id_t &id, const gamepad_arrival_
         // slot is stale and would otherwise block the new controller.
         BOOST_LOG(info) << "PS4 input: a different controller arrived (new global="sv << id.globalIndex << ", had nr="sv
                         << raw->pad_nr << "); replacing the virtual controller"sv;
-        close_virtual_pad(raw->pad);
-        raw->pad = nullptr;
+        close_virtual_pad(raw);  // releases to neutral, deletes the device, clears open/device
         raw->pad_nr = -1;
     }
-    // A signed-in user if there is one, else let the console ask "Who's using this controller?".
-    uint32_t user = ps_pad_default_user();
-    if (!user) user = PS_PAD_NO_USER;
-    ps_pad *pad = nullptr;
-    const int rc = ps_pad_open(user, &pad);
-    if (rc < 0 || !pad) {
-        BOOST_LOG(warning) << "PS4 input: could not add the virtual controller (/dev/hid): "sv << rc;
-        return -1;
+    // Create the virtual pad inside SceRemotePlay through the capture worker. This needs a live capture session (the worker
+    // is booted when the stream opens), which is already true by the time a gamepad is announced.
+    uint32_t device = 0;
+    const int rc = ps_scepad_add(&device);
+    if (rc != 0 || device == 0) {
+        BOOST_LOG(warning) << "PS4 input: could not create the virtual controller in SceRemotePlay (rc="sv << rc
+                           << "); no capture session active yet"sv;
+        raw->pad_nr = id.globalIndex;  // remember the slot so a re-announce/rebind can try again
+        raw->open = false;
+        return 0;
     }
-    const int init_rc = ps_scepad_init();  // libScePad for the inject path; on PS4 this does not hang
-    raw->pad = pad;
+    raw->device = device;
+    raw->open = true;
     raw->pad_nr = id.globalIndex;
     // A fresh pad starts level: no turn, gravity down, buttons/sticks neutral, until the client's first samples arrive.
     raw->gyro[0] = raw->gyro[1] = raw->gyro[2] = 0;
     raw->accel[0] = raw->accel[2] = 0;
     raw->accel[1] = 1;
     raw->last = ps_pad_state{0, 128, 128, 128, 128, 0, 0};
-    BOOST_LOG(info) << "PS4 input: virtual DualShock 4 added, device id "sv << ps_pad_device_id(pad) << " for global index "sv
-                    << id.globalIndex << " (scePadInit rc="sv << init_rc << ')'
-                    << (user == PS_PAD_NO_USER ? "; pick a profile on the console"sv : ""sv);
+    BOOST_LOG(info) << "PS4 input: virtual DualShock 4 created in SceRemotePlay, device id "sv << device
+                    << " for global index "sv << id.globalIndex;
     request_motion(*raw);
     return 0;
 }
@@ -508,9 +511,9 @@ int rebind_gamepad(input_t &input, const gamepad_id_t &id, feedback_queue_t feed
     std::lock_guard lock(raw->mutex);
     BOOST_LOG(info) << "PS4 input: gamepad rebind, global="sv << id.globalIndex << " clientIdx="sv
                     << static_cast<int>(id.clientRelativeIndex)
-                    << (raw->pad ? " (open pad nr="s + std::to_string(raw->pad_nr) + ")"s : " (no pad open)"s);
+                    << (raw->open ? " (open pad nr="s + std::to_string(raw->pad_nr) + ")"s : " (no pad open)"s);
     // Single pad: if this is our controller's slot, keep it; otherwise there is nothing to rebind.
-    if (!raw->pad || raw->pad_nr != id.globalIndex) return -1;
+    if (!raw->open || raw->pad_nr != id.globalIndex) return -1;
     // A rebind carries a fresh feedback queue; keep it and re-request motion for the reconnected client.
     raw->feedback = std::move(feedback);
     raw->client_index = id.clientRelativeIndex;
@@ -522,13 +525,12 @@ void free_gamepad(input_t &input, int nr) {
     auto raw = static_cast<input_raw_t *>(input.get());
     std::lock_guard lock(raw->mutex);
     BOOST_LOG(info) << "PS4 input: gamepad free requested for nr="sv << nr
-                    << (raw->pad ? ", open pad nr="s + std::to_string(raw->pad_nr) : ", no pad open"s);
-    if (raw->pad && nr == raw->pad_nr) {
-        close_virtual_pad(raw->pad);
-        raw->pad = nullptr;
+                    << (raw->open ? ", open pad nr="s + std::to_string(raw->pad_nr) : ", no pad open"s);
+    if (raw->open && nr == raw->pad_nr) {
+        close_virtual_pad(raw);  // releases to neutral, deletes the device, clears open/device
         raw->pad_nr = -1;
         raw->feedback.reset();  // the session's queue goes with the pad
-    } else if (raw->pad) {
+    } else if (raw->open) {
         // Moonlight asked to free a slot that is not the one we hold. Log it (diagnostic): in the single-slot model this
         // means the removal index didn't match our pad, which would leave the controller stranded.
         BOOST_LOG(info) << "PS4 input: free nr="sv << nr << " does not match the open pad (nr="sv << raw->pad_nr

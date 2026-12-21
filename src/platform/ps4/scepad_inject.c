@@ -2,11 +2,15 @@
  * scepad_inject.h. ScePadData and the inject stamping are ported from ps5-gamepad-bridge (client/gc_types.h,
  * client/gc_main.c, GPL-3.0-or-later). */
 #include "platform/ps4/scepad_inject.h"
+#include <stdint.h>
 #include <string.h>
 
-extern int32_t scePadInit(void);
-extern int32_t scePadVirtualDeviceInsertData(int32_t handle, const void *pad_data);
-extern int32_t scePadVirtualDeviceDeleteDevice(int32_t handle);
+/* The virtual pad lives inside SceRemotePlay now, created and fed through the capture worker (pbs-payload
+ * capture/remote.c), so the daemon keeps running. This layer only builds the ScePadData packet; delivery is the worker's.
+ * Declared here (plain C linkage) instead of including the PBS headers so the host target needs no PBS include path. */
+extern int pbs_ps4_pad_add(uint32_t *device);
+extern int pbs_ps4_pad_insert(uint32_t device, const unsigned char *packet);
+extern int pbs_ps4_pad_remove(uint32_t device);
 
 /* The PS5 ScePadData layout, used verbatim on PS4 (ps5-gamepad-bridge gc_types.h). Buttons, both sticks, the analog
  * triggers and the motion block (angular velocity + acceleration; orientation left level) are populated; the touchpad
@@ -40,8 +44,6 @@ typedef struct {
     uint8_t count;
     uint8_t unknown[15];
 } sce_pad_data;
-
-static int init_done;
 
 /* SDL/Moonlight sensor frame -> DualShock 4 native frame.
  *
@@ -78,21 +80,15 @@ static void remap(const axis_map m[3], const float in[3], float out[3]) {
     for (int i = 0; i < 3; i++) out[i] = m[i].sign * in[m[i].src];
 }
 
-int ps_scepad_init(void) {
-    if (init_done) return 0;
-    const int rc = scePadInit();
-    init_done = 1;
-    return rc;
+int ps_scepad_add(uint32_t *device) {
+    return pbs_ps4_pad_add(device);
 }
 
-int ps_scepad_remove(int32_t handle) {
-    // The /dev/hid DELETE (ps_pad_close) removes the HID device, but libScePad keeps its own virtual-device entry for the
-    // handle it has been fed through scePadVirtualDeviceInsertData; the console then still lists a leftover controller.
-    // scePadVirtualDeviceDeleteDevice clears that entry.
-    return scePadVirtualDeviceDeleteDevice(handle);
+int ps_scepad_remove(uint32_t device) {
+    return pbs_ps4_pad_remove(device);
 }
 
-int ps_scepad_inject(int32_t handle, uint32_t buttons, uint8_t lx, uint8_t ly, uint8_t rx, uint8_t ry, uint8_t l2,
+int ps_scepad_inject(uint32_t device, uint32_t buttons, uint8_t lx, uint8_t ly, uint8_t rx, uint8_t ry, uint8_t l2,
                      uint8_t r2, const float gyro[3], const float accel[3]) {
     static uint64_t stamp;
     static uint8_t count;
@@ -126,5 +122,10 @@ int ps_scepad_inject(int32_t handle, uint32_t buttons, uint8_t lx, uint8_t ly, u
     count += 1;
     data.timestamp = stamp;
     data.count = count;
-    return scePadVirtualDeviceInsertData(handle, &data);
+    // Deliver through the capture worker. sce_pad_data is <= 0x80; copy it into a zero-padded 0x80 packet so libScePad reads
+    // a clean, fully-initialised buffer in SceRemotePlay regardless of the struct's exact size.
+    unsigned char packet[0x80];
+    memset(packet, 0, sizeof packet);
+    memcpy(packet, &data, sizeof data < sizeof packet ? sizeof data : sizeof packet);
+    return pbs_ps4_pad_insert(device, packet);
 }

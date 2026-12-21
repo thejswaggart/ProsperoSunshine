@@ -101,5 +101,34 @@ target_link_libraries(prospero_sunshine_ps4 PRIVATE prospero_ps4_pbs prospero_ps
     dep::ssl dep::crypto dep::opus dep::enet dep::nanors dep::miniupnpc "-Wl,--end-group" c++experimental
     # libc++'s std::filesystem needs openat, unlinkat, fchmodat and pathconf, which only the libkernel_sys stub exports. At
     # run time the SDK's loader (crt/rtld.c) maps libkernel, libkernel_web and libkernel_sys to the same module.
-    kernel_sys
-    ScePad)  # scePadVirtualDeviceInsertData for controller input
+    kernel_sys)  # libScePad is loaded + resolved at runtime inside the payload (scepad_inject.c), not linked, so
+                 # scePadInit()/scePadVirtualDeviceInsertData resolve against the actually-loaded module instead of a
+                 # link stub that crashes a payload under nexHEN.
+
+# Read-only reconnaissance probe (not shipped): which system process exposes libScePad's virtual-device exports (so it
+# could host the injected virtual pad) and which has libSceAvcap (where the PBS fast-call trampoline already works). It
+# only reads each process's module list through the kernel — no ptrace, no remote calls. Reuses pbs_find_pid /
+# pbs_resolve_in from the PBS inject library already linked into the host. See src/probes/pad_inject_probe.c.
+add_executable(pad_inject_probe src/probes/pad_inject_probe.c)
+target_include_directories(pad_inject_probe PRIVATE src "${PBS_SRC}")
+target_compile_options(pad_inject_probe PRIVATE ${PROSPERO_WARNINGS})
+target_link_libraries(pad_inject_probe PRIVATE prospero_ps4_pbs kernel_sys)
+
+# Proof-of-concept call-probe (not shipped): drives libScePad's virtual-device AddDevice/InsertData/DeleteDevice INSIDE
+# SceRemotePlay via the PBS fast-call trampoline and reads the device id back from target memory — the step the in-payload
+# path could not do (copyout returned 0xFFFFFFFF). Same PBS defines as the object library so inject.h/layout.h match it.
+# See src/probes/pad_call_probe.c. Run with no active stream (capture holds the same PT_ATTACH).
+add_executable(pad_call_probe src/probes/pad_call_probe.c)
+target_include_directories(pad_call_probe PRIVATE src "${PBS_SRC}")
+target_compile_definitions(pad_call_probe PRIVATE PBS_PS4 PBS_PS4_DYNAMIC_LAYOUT=1)
+target_compile_options(pad_call_probe PRIVATE ${PROSPERO_WARNINGS})
+target_link_libraries(pad_call_probe PRIVATE prospero_ps4_pbs kernel_sys)
+
+# Input-delivery test (not shipped): creates the virtual pad in SceRemotePlay (as pad_call_probe proved) and sweeps the left
+# stick so the home-screen cursor should visibly move — confirms the injected pad is routed to the foreground and assigned
+# to the user. See src/probes/pad_drive_probe.c. Run with no active stream.
+add_executable(pad_drive_probe src/probes/pad_drive_probe.c)
+target_include_directories(pad_drive_probe PRIVATE src "${PBS_SRC}")
+target_compile_definitions(pad_drive_probe PRIVATE PBS_PS4 PBS_PS4_DYNAMIC_LAYOUT=1)
+target_compile_options(pad_drive_probe PRIVATE ${PROSPERO_WARNINGS})
+target_link_libraries(pad_drive_probe PRIVATE prospero_ps4_pbs kernel_sys)
