@@ -306,6 +306,7 @@ struct input_raw_t {
     uint32_t device = 0;  // libScePad virtual-device id inside SceRemotePlay (from ps_scepad_add), 0 when none
     bool open = false;    // a virtual pad is currently created for this slot
     int pad_nr = -1;  // the Moonlight global index that owns the pad
+    uint8_t ctype = 0;  // Moonlight controller type (LI_CTYPE_*) from the arrival packet; selects the button mapping
     // Motion: a client only sends the sensors the host asks for, so the owning session's control-stream queue is kept to
     // make that request, with the device-relative index the client echoes back in each motion packet. The latest sample
     // is stamped into every injected frame (the PS4 input path is scePadVirtualDeviceInsertData, not the /dev/hid block,
@@ -363,7 +364,11 @@ uint8_t to_axis(int value) {
     return value < 0 ? 0 : value > 255 ? 255 : (uint8_t)value;
 }
 
-uint32_t to_ds4_buttons(uint32_t m) {
+// back_is_touchpad: route Moonlight's BACK (the small left button) to the DS4 touchpad CLICK instead of Share/Create. An
+// Xbox One/Series pad has no touchpad, so its "View" button (which Moonlight reports as BACK) is otherwise dead on the PS4
+// side; mapping it to the touchpad click makes it useful (e.g. the map/inventory bound to the touchpad in some games). A
+// real PlayStation pad keeps BACK as Share and uses its own TOUCHPAD_BUTTON for the touchpad click.
+uint32_t to_ds4_buttons(uint32_t m, bool back_is_touchpad) {
     uint32_t b = 0;
     if (m & DPAD_UP) b |= PS_PAD_UP;
     if (m & DPAD_DOWN) b |= PS_PAD_DOWN;
@@ -378,7 +383,7 @@ uint32_t to_ds4_buttons(uint32_t m) {
     if (m & LEFT_STICK) b |= PS_PAD_L3;
     if (m & RIGHT_STICK) b |= PS_PAD_R3;
     if (m & START) b |= PS_PAD_OPTIONS;
-    if (m & BACK) b |= PS_PAD_CREATE;  // DS4 Share
+    if (m & BACK) b |= back_is_touchpad ? PS_PAD_TOUCHPAD : PS_PAD_CREATE;  // Xbox View -> touchpad click; else DS4 Share
     if (m & HOME) b |= PS_PAD_PS;
     if (m & TOUCHPAD_BUTTON) b |= PS_PAD_TOUCHPAD;
     return b;
@@ -398,7 +403,7 @@ void gamepad_update(input_t &input, int nr, const gamepad_state_t &state) {
     std::lock_guard lock(raw->mutex);
     if (!raw->open || nr != raw->pad_nr) return;
     ps_pad_state s{};
-    s.buttons = to_ds4_buttons(state.buttonFlags);
+    s.buttons = to_ds4_buttons(state.buttonFlags, raw->ctype == LI_CTYPE_XBOX);
     if (state.lt) s.buttons |= PS_PAD_L2;  // the digital L2/R2 bits, set once the analog trigger moves
     if (state.rt) s.buttons |= PS_PAD_R2;
     s.lx = to_axis(state.lsX);
@@ -456,14 +461,16 @@ void gamepad_battery(input_t &, const gamepad_battery_t &) {}
 void touch_update(client_input_t *, const touch_port_t &, const touch_input_t &) {}
 void pen_update(client_input_t *, const touch_port_t &, const pen_input_t &) {}
 
-int alloc_gamepad(input_t &input, const gamepad_id_t &id, const gamepad_arrival_t &, feedback_queue_t feedback) {
+int alloc_gamepad(input_t &input, const gamepad_id_t &id, const gamepad_arrival_t &arrival, feedback_queue_t feedback) {
     auto raw = static_cast<input_raw_t *>(input.get());
     std::lock_guard lock(raw->mutex);
-    // Keep the owning session's queue and the client-relative index so the motion request reaches this client.
+    // Keep the owning session's queue and the client-relative index so the motion request reaches this client. The
+    // controller type selects the button mapping (e.g. an Xbox pad's View button -> DS4 touchpad click; see to_ds4_buttons).
     raw->feedback = std::move(feedback);
     raw->client_index = id.clientRelativeIndex;
+    raw->ctype = arrival.type;
     BOOST_LOG(info) << "PS4 input: gamepad arrival, global="sv << id.globalIndex << " clientIdx="sv
-                    << static_cast<int>(id.clientRelativeIndex)
+                    << static_cast<int>(id.clientRelativeIndex) << " type="sv << static_cast<int>(arrival.type)
                     << (raw->open ? " (a pad is already open for nr="s + std::to_string(raw->pad_nr) + ")"s : ""s);
     if (raw->open) {
         if (raw->pad_nr == id.globalIndex) {
